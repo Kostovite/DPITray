@@ -5,6 +5,7 @@ goodbyedpi-*/
 *.exe
 *.obj
 /manager/
+/dist/
 /ui/bin/
 /ui/obj/
 

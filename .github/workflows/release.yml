@@ -1,0 +1,48 @@
+name: release
+
+# Push a tag such as v1.0.0 to publish a release. "Run workflow" only builds the files.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco upgrade innosetup -y --no-progress
+          if ($LASTEXITCODE) { throw 'Inno Setup install failed.' }
+      - name: Build
+        shell: powershell
+        run: .\build.ps1
+      - name: Package
+        shell: powershell
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { '0.0.0' }
+          .\package.ps1 -Version $version
+          if (-not (Test-Path "dist\DpiTray-$version-x64-setup.exe")) { throw 'No installer was made.' }
+          Get-ChildItem dist -File | ForEach-Object { "$((Get-FileHash $_.FullName).Hash.ToLower())  $($_.Name)" } | Set-Content "$env:RUNNER_TEMP\SHA256SUMS.txt"
+          Copy-Item "$env:RUNNER_TEMP\SHA256SUMS.txt" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DpiTray
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --title "DpiTray $env:GITHUB_REF_NAME" --generate-notes --verify-tag

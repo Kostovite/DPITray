@@ -34,6 +34,16 @@ On Windows 7:
 
 To build (on Windows 10 or 11): Visual Studio Build Tools with the C++ workload, and the .NET 9 SDK.
 
+## Install
+
+Download from [Releases](https://github.com/Kostovite/DPITray/releases):
+
+- `DpiTray-<version>-x64-setup.exe` installs to Program Files.
+- `DpiTray-<version>-x64-portable.zip` runs from any folder.
+
+Both include GoodbyeDPI and the runtime the manager window needs. They are not code-signed, so
+Windows SmartScreen may warn you; `SHA256SUMS.txt` lists the checksums.
+
 ## Build and run
 
 ```powershell
@@ -72,11 +82,12 @@ Subdomains are included. Restart DpiTray after editing the file by hand.
 
 ## Third-party software
 
-Not included in this repository; downloaded to your computer from the official release:
+Not included in this repository. The build downloads them from the official release, and the
+release packages include them unmodified:
 
 | Component | License |
 |---|---|
 | [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI) by ValdikSS | Apache-2.0 |
 | [WinDivert](https://github.com/basil00/WinDivert) by basil00 | LGPL-3.0 or GPL-2.0 |
 
-Their license texts are in the downloaded `licenses` folder.
+Their license texts are in the `licenses` folder next to them.
