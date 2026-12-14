@@ -1,4 +1,4 @@
-# DpiTray
+# <img src="assets/logo.png" width="40" alt=""> DpiTray
 
 A small Windows tray front end for [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI).
 Keep your hostnames in groups and switch groups or single hosts on and off.
@@ -10,17 +10,29 @@ This is an unofficial project, not affiliated with or endorsed by the GoodbyeDPI
 - Tray icon: middle-click turns GoodbyeDPI on or off, left-click opens the manager.
 - Groups of hosts, editable from the tray menu or a WinUI 3 window.
 - "Connecting now": hostnames your programs look up, one click to add them.
+- Lock icon that shows on or off. Use your own with **Change icon...** (`.ico` or `.png`).
 - GoodbyeDPI is downloaded from its official release if it is missing.
 
-The tray is plain C (Win32, no C runtime, AVX2). The manager is C#/WinUI 3 compiled to
-native code, and runs only while its window is open.
+The tray is plain C (Win32, no C runtime) and uses AVX2 only when the CPU has it. There are
+two manager windows: a WinUI 3 one (C#, compiled to native code) and a plain Win32 one built
+into the tray.
 
-## Requirements
+## Windows versions
 
-- Windows 11, x64, CPU with AVX2
-- Administrator rights
-- [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads) for the manager window
-- To build: Visual Studio Build Tools with the C++ workload, and the .NET 9 SDK
+| Windows | Tray | Manager window |
+|---|---|---|
+| 11, and 10 version 1809 or later | yes | WinUI 3 (classic available from the menu) |
+| 7 SP1, 8, 8.1, older 10 | yes | classic |
+
+x64 only. Run it as administrator. Nothing else needs installing to run it.
+
+On Windows 7:
+
+- GoodbyeDPI's driver needs update KB3033929 (SHA-256 signatures).
+- The automatic download needs .NET Framework 4.5 or later, for TLS 1.2.
+- "Connecting now" may stay empty; the DNS events it reads are documented from Windows 8 on.
+
+To build (on Windows 10 or 11): Visual Studio Build Tools with the C++ workload, and the .NET 9 SDK.
 
 ## Build and run
 
@@ -40,6 +52,7 @@ GitHub and refuses to install it if the SHA-256 checksum differs.
 exe=goodbyedpi-0.2.3rc3-2\x86_64\goodbyedpi.exe
 args=-e 2 --native-frag
 connect=0
+icon=
 
 [+Steam]
 steampowered.com

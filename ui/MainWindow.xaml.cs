@@ -32,6 +32,7 @@ public sealed partial class MainWindow : Window
     private int _seq = -1;
     private bool _on, _busy, _syncing;
     private string? _selected;
+    private string? _icon;
 
     public MainWindow()
     {
@@ -39,6 +40,9 @@ public sealed partial class MainWindow : Window
         var argv = Environment.GetCommandLineArgs();
         _tray = argv.Length > 1 ? argv[1] : "DpiTray";
 
+        // Windows 10 has no Mica: paint a solid background instead.
+        if (!Microsoft.UI.Composition.SystemBackdrops.MicaController.IsSupported())
+            Root.Background = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["SolidBackgroundFillColorBaseBrush"];
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
         double scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
@@ -92,6 +96,7 @@ public sealed partial class MainWindow : Window
             switch (f[0])
             {
                 case "S" when f.Length >= 3: _on = f[1] == "1"; monitor = f[2] == "1"; break;
+                case "I" when f.Length >= 2: ShowIcon(f[1]); break;
                 case "G" when f.Length >= 3:
                     groups.Add((f[2], f[1] == "1"));
                     _byGroup[f[2]] = current = new();
@@ -104,6 +109,7 @@ public sealed partial class MainWindow : Window
         }
 
         _syncing = true;
+        LockGlyph.Glyph = _on ? "\uE72E" : "\uE785";
         Status.Text = _on ? "On - your listed hosts are being unblocked" : "Off";
         if (!_busy) Power.IsOn = _on;
 
@@ -117,6 +123,17 @@ public sealed partial class MainWindow : Window
                   : _recents.Count == 0 ? "Open a site or app to see its hostnames here. Browsers using Secure DNS are not shown."
                   : "+ adds the domain to the selected group. Right-click for the exact host.";
         _syncing = false;
+    }
+
+    private void ShowIcon(string custom)
+    {
+        var path = File.Exists(custom) ? custom : Path.Combine(AppContext.BaseDirectory, "app.ico");
+        if (path == _icon || !File.Exists(path)) return;
+        _icon = path;
+        Logo.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(path));
+        // The taskbar only takes .ico files.
+        AppWindow.SetIcon(path.EndsWith(".ico", StringComparison.OrdinalIgnoreCase)
+            ? path : Path.Combine(AppContext.BaseDirectory, "app.ico"));
     }
 
     private void ShowHosts()

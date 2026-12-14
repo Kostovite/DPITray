@@ -16,9 +16,10 @@
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <Grid x:Name="AppTitleBar" Padding="16,0,0,0">
+        <StackPanel x:Name="AppTitleBar" Orientation="Horizontal" Spacing="12" Padding="16,0,0,0" Background="Transparent">
+            <Image x:Name="Logo" Width="16" Height="16" VerticalAlignment="Center"/>
             <TextBlock Text="DpiTray" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}"/>
-        </Grid>
+        </StackPanel>
 
         <Grid Grid.Row="1" Style="{StaticResource Card}" Margin="16,0,16,12" Padding="16,12" ColumnSpacing="12">
             <Grid.ColumnDefinitions>
@@ -26,7 +27,7 @@
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <FontIcon Glyph="&#xEA18;" FontSize="24" VerticalAlignment="Center"/>
+            <FontIcon x:Name="LockGlyph" Glyph="&#xE785;" FontSize="24" VerticalAlignment="Center"/>
             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                 <TextBlock Text="GoodbyeDPI" Style="{StaticResource BodyStrongTextBlockStyle}"/>
                 <TextBlock x:Name="Status" Style="{StaticResource CaptionTextBlockStyle}"

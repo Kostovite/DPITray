@@ -2,9 +2,13 @@
 #define UNICODE
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
+#define _WIN32_WINNT 0x0601    // Windows 7: newer APIs must be looked up at run time
+#define WINVER 0x0601
 #define INITGUID
 #include <windows.h>
 #include <shellapi.h>
+#include <commdlg.h>
+#include <commctrl.h>
 #include <tlhelp32.h>
 #include <winsvc.h>
 #include <evntrace.h>
@@ -29,7 +33,7 @@ void *memcpy(void *d, const void *s, size_t n) { __movsb((unsigned char *)d, (co
 
 enum { WM_TRAY = WM_APP + 1, WM_DNS, WM_EXITED, WM_SHOWUI, WM_FETCHED };
 enum { T_APPLY = 1, T_PUBLISH };
-enum { A_TOGGLE = 1, A_GROUP, A_HOST, A_CLIP, A_ADDRECENT, A_MANAGE, A_CONNECT, A_BOOT, A_CONFIG, A_EXIT };
+enum { A_TOGGLE = 1, A_GROUP, A_HOST, A_CLIP, A_ADDRECENT, A_MANAGE, A_CONNECT, A_BOOT, A_CONFIG, A_ICON, A_NOICON, A_CLASSIC, A_EXIT };
 typedef struct { WCHAR name[HOSTLEN]; BOOL on; } Host;
 typedef struct { WCHAR name[64]; BOOL on; int n, cap; Host *h; } Group;
 typedef struct { WCHAR host[HOSTLEN]; WCHAR proc[64]; int count; } Recent;
@@ -39,9 +43,9 @@ typedef struct { BYTE type; short g, i; } Action;
 static Group G[MAXG]; static int nG;
 static Recent R[RECENT]; static int nR;          // newest first
 static Action Act[MAXACT]; static int nAct;
-static WCHAR Dir[MAX_PATH], CfgPath[MAX_PATH], HostsPath[MAX_PATH], ExeRel[MAX_PATH], Args[512];
+static WCHAR Dir[MAX_PATH], CfgPath[MAX_PATH], HostsPath[MAX_PATH], ExeRel[MAX_PATH], IconRel[MAX_PATH], Args[512];
 static BOOL Connect = FALSE, Boot, Paused, PublishPending;
-static HWND Main;
+static HWND Main, Ui;                             // Ui = classic window
 static HANDLE Manager; static DWORD ManagerPid;
 static HANDLE Fetching, FetchWait;
 static LONG *State;                              // shared memory read by the manager window
@@ -52,6 +56,10 @@ static TRACEHANDLE Session, Consumer; static HANDLE EtwThread;
 
 static void Refresh(void);
 static void Publish(void);
+static void FillUi(void);
+static void FillRecent(void);
+static void ShowClassic(void);
+static BOOL HasAvx2;
 static void Apply(void);
 static BOOL Start(void);
 static void Stop(BOOL unload);
@@ -59,13 +67,25 @@ static void Stop(BOOL unload);
 /* ------------------------------------------------------------------ text */
 
 // AVX2: find the next '\n' (16 UTF-16 units per step). Buffer is padded by 32 bytes.
+static BOOL DetectAvx2(void) {
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return FALSE;
+    __cpuid(r, 1);
+    if ((r[2] & (3 << 27)) != (3 << 27) || (_xgetbv(0) & 6) != 6) return FALSE;   // OSXSAVE, AVX, YMM enabled
+    __cpuidex(r, 7, 0);
+    return (r[1] >> 5) & 1;
+}
+
 static const WCHAR *FindEol(const WCHAR *p, const WCHAR *end) {
+    if (!HasAvx2) { while (p < end && *p != '\n') p++; return p; }
     const __m256i nl = _mm256_set1_epi16('\n');
     while (p < end) {
         unsigned m = (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi16(_mm256_loadu_si256((const __m256i *)p), nl));
-        if (m) { unsigned long bit; _BitScanForward(&bit, m); p += bit / 2; return p < end ? p : end; }
+        if (m) { unsigned long bit; _BitScanForward(&bit, m); _mm256_zeroupper(); p += bit / 2; return p < end ? p : end; }
         p += 16;
     }
+    _mm256_zeroupper();
     return end;
 }
 
@@ -198,6 +218,7 @@ static void SaveConfig(void) {
     Put(&s, L"# DpiTray config. [+Group] is on, [-Group] is off, -host is a disabled host.\r\n");
     Put(&s, L"exe="); Put(&s, ExeRel);
     Put(&s, L"\r\nargs="); Put(&s, Args);
+    Put(&s, L"\r\nicon="); Put(&s, IconRel);
     Put(&s, Connect ? L"\r\nconnect=1\r\n" : L"\r\nconnect=0\r\n");
     for (int g = 0; g < nG; g++) {
         Put(&s, G[g].on ? L"\r\n[+" : L"\r\n[-"); Put(&s, G[g].name); Put(&s, L"]\r\n");
@@ -267,6 +288,7 @@ static void LoadConfig(void) {
             cur = AddGroup(name, p[1] != '-');
         }
         else if (Prefix(p, n, L"exe=")) lstrcpynW(ExeRel, p + 4, min(n - 3, MAX_PATH));
+        else if (Prefix(p, n, L"icon=")) lstrcpynW(IconRel, p + 5, min(n - 4, MAX_PATH));
         else if (Prefix(p, n, L"args=")) lstrcpynW(Args, p + 5, min(n - 4, 512));
         else if (Prefix(p, n, L"connect=")) Connect = n > 8 && p[8] == '1';
         else {
@@ -529,20 +551,51 @@ static BOOL BootEnabled(void) {
     return Run(cmd, 5000) == 0;
 }
 
+static void XmlText(const WCHAR *in, WCHAR *out) {
+    for (; *in; in++) {
+        const WCHAR *e = *in == '&' ? L"&amp;" : *in == '<' ? L"&lt;" : *in == '>' ? L"&gt;" : 0;
+        if (e) while (*e) *out++ = *e++; else *out++ = *in;
+    }
+    *out = 0;
+}
+
+// Task Scheduler is the only way to start an elevated app at logon without a UAC prompt.
+// schtasks with an XML definition works from Windows 7 on.
 static void SetBoot(BOOL on) {
-    static WCHAR cmd[1400];
+    static WCHAR cmd[MAX_PATH * 3], xml[4096], exe[MAX_PATH], safe[MAX_PATH * 5], user[600], safeUser[1024], file[MAX_PATH + 16];
+    BOOL ok = FALSE;
+    UINT sys = GetSystemDirectoryW(exe, MAX_PATH);
+    static WCHAR tool[MAX_PATH + 16];
+    lstrcpyW(tool, exe); lstrcpyW(tool + sys, L"\\schtasks.exe");
     if (on) {
-        WCHAR exe[MAX_PATH], q[MAX_PATH * 2]; int j = 0;
         GetModuleFileNameW(0, exe, MAX_PATH);
-        for (int i = 0; exe[i]; i++) { if (exe[i] == '\'') q[j++] = '\''; q[j++] = exe[i]; }
-        q[j] = 0;
-        // Task Scheduler is the only way to start an elevated app at logon without a UAC prompt.
-        wsprintfW(cmd, L"powershell.exe -NoProfile -Command \"Register-ScheduledTask -Force -TaskName DpiTray "
-            L"-Action (New-ScheduledTaskAction -Execute '%s') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) "
-            L"-Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest) "
-            L"-Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0)\"", q);
-    } else lstrcpyW(cmd, L"schtasks.exe /delete /tn DpiTray /f");
-    if (Run(cmd, 20000) != 0) Balloon(L"Could not change the startup task.");
+        DWORD n = GetEnvironmentVariableW(L"USERDOMAIN", user, 256);
+        if (n) user[n++] = '\\';
+        GetEnvironmentVariableW(L"USERNAME", user + n, 256);
+        XmlText(exe, safe); XmlText(user, safeUser);
+        lstrcpyW(xml, L"\xFEFF<?xml version=\"1.0\" encoding=\"UTF-16\"?>"
+            L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Triggers><LogonTrigger><UserId>");
+        lstrcatW(xml, safeUser);
+        lstrcatW(xml, L"</UserId></LogonTrigger></Triggers><Principals><Principal id=\"Author\"><UserId>");
+        lstrcatW(xml, safeUser);
+        lstrcatW(xml, L"</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>"
+            L"<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
+            L"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Actions Context=\"Author\"><Exec><Command>");
+        lstrcatW(xml, safe);
+        lstrcatW(xml, L"</Command></Exec></Actions></Task>");
+        wsprintfW(file, L"%s\\DpiTray.task.xml", Dir);
+        HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD w; WriteFile(f, xml, lstrlenW(xml) * 2, &w, 0); CloseHandle(f);
+            wsprintfW(cmd, L"\"%s\" /create /tn DpiTray /xml \"%s\" /f", tool, file);
+            ok = Run(cmd, 20000) == 0;
+            DeleteFileW(file);
+        }
+    } else {
+        wsprintfW(cmd, L"\"%s\" /delete /tn DpiTray /f", tool);
+        ok = Run(cmd, 20000) == 0;
+    }
+    if (!ok) Balloon(L"Could not change the startup task.");
 }
 
 /* ------------------------------------------------------------------ clipboard */
@@ -571,12 +624,16 @@ static void AddFromClipboard(int g) {
 /* ------------------------------------------------------------------ manager (WinUI) link */
 
 // State is published as tab-separated lines; seq is odd while it is being written.
+static void IconPath(WCHAR *out);
+
 static void Publish(void) {
     PublishPending = FALSE;
     if (!State) return;
     Str s = {0};
     WCHAR line[HOSTLEN * 2 + 128];
     wsprintfW(line, L"S\t%d\t%d\n", Child != 0, EtwThread != 0); Put(&s, line);
+    WCHAR icon[MAX_PATH * 2]; IconPath(icon);
+    wsprintfW(line, L"I\t%.500s\n", icon); Put(&s, line);
     for (int g = 0; g < nG; g++) {
         wsprintfW(line, L"G\t%d\t%s\n", G[g].on, G[g].name); Put(&s, line);
         for (int i = 0; i < G[g].n; i++) { wsprintfW(line, L"H\t%d\t%s\n", G[g].h[i].on, G[g].h[i].name); Put(&s, line); }
@@ -593,7 +650,7 @@ static void Publish(void) {
     if (s.p) HeapFree(GetProcessHeap(), 0, s.p);
 }
 
-static void Refresh(void) { TrayIcon(NIM_MODIFY); Publish(); }
+static void Refresh(void) { TrayIcon(NIM_MODIFY); Publish(); FillUi(); }
 
 static void Toggle(void) { Paused = FALSE; if (Child) Stop(TRUE); else Start(); }
 
@@ -661,7 +718,17 @@ static BOOL CALLBACK ManagerWindow(HWND w, LPARAM msg) {
     return TRUE;
 }
 
+static BOOL CanRunWinUi(void) {
+    typedef LONG (WINAPI *GetVer)(OSVERSIONINFOW *);
+    GetVer get = (GetVer)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    OSVERSIONINFOW v = { sizeof v };
+    WCHAR exe[MAX_PATH * 2];
+    wsprintfW(exe, L"%s\\manager\\DpiTray.Manager.exe", Dir);
+    return get && !get(&v) && v.dwBuildNumber >= 17763 && GetFileAttributesW(exe) != INVALID_FILE_ATTRIBUTES;
+}
+
 static void ShowUi(void) {
+    if (!CanRunWinUi()) { ShowClassic(); return; }
     if (Manager && WaitForSingleObject(Manager, 0) == WAIT_TIMEOUT) { EnumWindows(ManagerWindow, 0); return; }
     if (Manager) { CloseHandle(Manager); Manager = 0; }
     WCHAR exe[MAX_PATH * 2], cmd[MAX_PATH * 2 + 64];
@@ -669,11 +736,13 @@ static void ShowUi(void) {
     wsprintfW(cmd, L"\"%s\" %s", exe, APP);
     Publish();
     STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
-    if (!CreateProcessW(exe, cmd, 0, 0, FALSE, 0, 0, 0, &si, &pi)) { Balloon(L"Manager not found: manager\\DpiTray.Manager.exe"); return; }
+    if (!CreateProcessW(exe, cmd, 0, 0, FALSE, 0, 0, 0, &si, &pi)) { ShowClassic(); return; }
     CloseHandle(pi.hThread);
     Manager = pi.hProcess; ManagerPid = pi.dwProcessId;
     AllowSetForegroundWindow(ManagerPid);
 }
+
+#include "classic.c"
 
 /* ------------------------------------------------------------------ tray menu */
 
@@ -682,6 +751,9 @@ static UINT_PTR Id(BYTE type, int g, int i) {
     Act[nAct].type = type; Act[nAct].g = (short)g; Act[nAct].i = (short)i;
     return ++nAct;
 }
+
+static void ChooseIcon(void);
+static BOOL LoadIcons(void);
 
 static void Menu(void) {
     nAct = 0;
@@ -720,10 +792,13 @@ static void Menu(void) {
     if (!shown) AppendMenuW(rec, MF_GRAYED, 0, EtwThread ? L"Nothing new yet" : L"Monitor unavailable");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)rec, L"Add from recent connections");
     AppendMenuW(m, MF_STRING, Id(A_MANAGE, 0, 0), L"Manage lists...\t(click)");
+    if (CanRunWinUi()) AppendMenuW(m, MF_STRING, Id(A_CLASSIC, 0, 0), L"Classic window");
     AppendMenuW(m, MF_SEPARATOR, 0, 0);
     AppendMenuW(m, MF_STRING | (Connect ? MF_CHECKED : 0), Id(A_CONNECT, 0, 0), L"Turn on when DpiTray opens");
     AppendMenuW(m, MF_STRING | (Boot ? MF_CHECKED : 0), Id(A_BOOT, 0, 0), L"Start with Windows");
     AppendMenuW(m, MF_STRING, Id(A_CONFIG, 0, 0), L"Open config file");
+    AppendMenuW(m, MF_STRING, Id(A_ICON, 0, 0), L"Change icon...");
+    if (IconRel[0]) AppendMenuW(m, MF_STRING, Id(A_NOICON, 0, 0), L"Default icon");
     AppendMenuW(m, MF_STRING, Id(A_EXIT, 0, 0), L"Exit (turns off)");
 
     // Snapshot the recent hosts: new DNS events can reorder R[] while the menu is open.
@@ -744,6 +819,7 @@ static void Menu(void) {
     case A_CLIP: if (a.g < nG) AddFromClipboard(a.g); break;
     case A_ADDRECENT: if (a.g < nG) { AddHost(a.g, BaseDomain(snap[a.i]), TRUE); Apply(); } break;
     case A_MANAGE: ShowUi(); break;
+    case A_CLASSIC: ShowClassic(); break;
     case A_CONNECT: Connect = !Connect; SaveConfig(); break;
     case A_BOOT: SetBoot(!Boot); Boot = BootEnabled(); break;
     case A_CONFIG: {
@@ -752,6 +828,8 @@ static void Menu(void) {
         Balloon(L"Restart DpiTray after editing the file by hand.");
         break;
     }
+    case A_ICON: ChooseIcon(); break;
+    case A_NOICON: IconRel[0] = 0; LoadIcons(); SaveConfig(); Refresh(); break;
     case A_EXIT: DestroyWindow(Main); break;
     }
 }
@@ -777,7 +855,7 @@ static LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             if (Child && !SaveHosts()) { Stop(TRUE); Paused = TRUE; Balloon(L"Paused: no hosts enabled."); }
             else if (Child || (Paused && SaveHosts())) Start();
         }
-        else if (wp == T_PUBLISH) Publish();
+        else if (wp == T_PUBLISH) { Publish(); FillRecent(); }
         return 0;
     case WM_EXITED:
         if ((DWORD)wp == Generation && Child) {
@@ -801,42 +879,103 @@ static LRESULT CALLBACK MainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, m, wp, lp);
 }
 
-/* ------------------------------------------------------------------ startup */
+/* ------------------------------------------------------------------ icons */
 
-// Draw a filled disc, 8 pixels per AVX2 step.
-static HICON Disc(DWORD argb) {
-    static __declspec(align(32)) DWORD px[32 * 32];
-    const __m256i col = _mm256_set1_epi32((int)argb), r2 = _mm256_set1_epi32(30 * 30 + 1);
-    const __m256i x0 = _mm256_setr_epi32(-31, -29, -27, -25, -23, -21, -19, -17);
-    for (int y = 0; y < 32; y++) {
-        int dy = 2 * y - 31;
-        __m256i yy = _mm256_set1_epi32(dy * dy), x = x0;
-        for (int i = 0; i < 32; i += 8) {
-            __m256i d = _mm256_add_epi32(_mm256_mullo_epi32(x, x), yy);
-            _mm256_store_si256((__m256i *)&px[y * 32 + i], _mm256_and_si256(_mm256_cmpgt_epi32(r2, d), col));
-            x = _mm256_add_epi32(x, _mm256_set1_epi32(16));
-        }
-    }
-    static BYTE mask[32 * 4];
-    ICONINFO ii = { TRUE };
-    ii.hbmColor = CreateBitmap(32, 32, 1, 32, px);
-    ii.hbmMask = CreateBitmap(32, 32, 1, 1, mask);
-    HICON h = CreateIconIndirect(&ii);
-    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+// .ico through LoadImage; .png is valid icon resource data.
+static HICON LoadIconFile(const WCHAR *path, int size) {
+    HICON h = LoadImageW(0, path, IMAGE_ICON, size, size, LR_LOADFROMFILE);
+    if (h) return h;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD n = GetFileSize(f, 0), got = 0;
+    BYTE *data = n && n < (4 << 20) ? HeapAlloc(GetProcessHeap(), 0, n) : 0;
+    if (data && ReadFile(f, data, n, &got, 0) && got == n)
+        h = CreateIconFromResourceEx(data, n, TRUE, 0x00030000, size, size, 0);
+    if (data) HeapFree(GetProcessHeap(), 0, data);
+    CloseHandle(f);
     return h;
 }
 
-void Start_(void) {
-    if (!IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)) {
-        MessageBoxW(0, L"This build needs a CPU with AVX2.", APP, MB_ICONERROR); ExitProcess(1);
+// The "off" look of a custom icon: the same picture in grey.
+static HICON Grey(HICON src, int size) {
+    ICONINFO ii;
+    if (!GetIconInfo(src, &ii)) return CopyIcon(src);
+    HICON out = 0;
+    DWORD *px = HeapAlloc(GetProcessHeap(), 0, size * size * 4);
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB } };
+    HDC dc = GetDC(0);
+    if (px && ii.hbmColor && GetDIBits(dc, ii.hbmColor, 0, size, px, &bi, DIB_RGB_COLORS)) {
+        for (int i = 0; i < size * size; i++) {
+            DWORD c = px[i], y = (((c >> 16) & 255) * 77 + ((c >> 8) & 255) * 150 + (c & 255) * 29) >> 8;
+            px[i] = (c & 0xFF000000) | y * 0x010101;
+        }
+        SetDIBits(dc, ii.hbmColor, 0, size, px, &bi, DIB_RGB_COLORS);
+        out = CreateIconIndirect(&ii);
     }
+    ReleaseDC(0, dc);
+    if (px) HeapFree(GetProcessHeap(), 0, px);
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    return out ? out : CopyIcon(src);
+}
+
+static void IconPath(WCHAR *out) {
+    if (!IconRel[0] || (IconRel[1] == ':') || IconRel[0] == '\\') lstrcpyW(out, IconRel);
+    else wsprintfW(out, L"%s\\%s", Dir, IconRel);
+}
+
+// Custom icon from the config if it loads, otherwise the built-in lock.
+static BOOL LoadIcons(void) {
+    int size = GetSystemMetrics(SM_CXSMICON);
+    WCHAR path[MAX_PATH * 2]; HICON on = 0, off = 0;
+    IconPath(path);
+    if (path[0] && (on = LoadIconFile(path, size)) != 0) off = Grey(on, size);
+    BOOL custom = on != 0;
+    if (!on) {
+        HINSTANCE self = GetModuleHandleW(0);
+        on = LoadImageW(self, MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, 0);
+        off = LoadImageW(self, MAKEINTRESOURCEW(2), IMAGE_ICON, size, size, 0);
+    }
+    if (IcoOn) DestroyIcon(IcoOn);
+    if (IcoOff) DestroyIcon(IcoOff);
+    IcoOn = on; IcoOff = off;
+    return custom || !path[0];
+}
+
+static void ChooseIcon(void) {
+    static BOOL open;
+    if (open) return;
+    WCHAR file[MAX_PATH] = L"";
+    OPENFILENAMEW o = { sizeof o };
+    o.hwndOwner = Main;
+    o.lpstrFilter = L"Icon or PNG (*.ico, *.png)\0*.ico;*.png\0";
+    o.lpstrFile = file; o.nMaxFile = MAX_PATH;
+    o.lpstrTitle = L"Choose the DpiTray icon";
+    o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    open = TRUE;
+    BOOL ok = GetOpenFileNameW(&o);
+    open = FALSE;
+    if (!ok) return;
+    lstrcpynW(IconRel, file, MAX_PATH);
+    if (!LoadIcons()) { IconRel[0] = 0; LoadIcons(); Balloon(L"That file could not be used as an icon."); }
+    SaveConfig(); Refresh();
+}
+
+/* ------------------------------------------------------------------ startup */
+
+void Start_(void) {
+    HasAvx2 = DetectAvx2();
     CreateMutexW(0, FALSE, L"Local\\" APP L"Single");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = FindWindowW(APP L"Main", 0);
         if (other) PostMessageW(other, WM_SHOWUI, 0, 0);
         ExitProcess(0);
     }
-    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);   // elevated: no DLL planting
+    // elevated: no DLL planting (missing on an unpatched Windows 7)
+    typedef BOOL (WINAPI *SetDirs)(DWORD);
+    SetDirs dirs = (SetDirs)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetDefaultDllDirectories");
+    if (dirs) dirs(0x00000800 /* LOAD_LIBRARY_SEARCH_SYSTEM32 */);
+    INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
 
     GetModuleFileNameW(0, Dir, MAX_PATH);
     for (int i = lstrlenW(Dir) - 1; i > 0; i--) if (Dir[i] == '\\') { Dir[i] = 0; break; }
@@ -848,7 +987,10 @@ void Start_(void) {
     wc.hInstance = GetModuleHandleW(0);
     wc.lpfnWndProc = MainProc; wc.lpszClassName = APP L"Main";
     RegisterClassW(&wc);
-    IcoOn = Disc(0xFF22C55E); IcoOff = Disc(0xFF8A8F98);
+    wc.lpfnWndProc = UiProc; wc.lpszClassName = APP L"Ui";
+    wc.hCursor = LoadCursorW(0, IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    RegisterClassW(&wc);
+    LoadIcons();
     TaskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
     Main = CreateWindowExW(0, APP L"Main", APP, WS_OVERLAPPED, 0, 0, 0, 0, 0, 0, wc.hInstance, 0);
     ChangeWindowMessageFilterEx(Main, TaskbarMsg, MSGFLT_ALLOW, 0);
@@ -865,6 +1007,7 @@ void Start_(void) {
 
     MSG msg;
     while (GetMessageW(&msg, 0, 0, 0) > 0) {
+        if (Ui && IsDialogMessageW(Ui, &msg)) continue;
         TranslateMessage(&msg); DispatchMessageW(&msg);
     }
     StopWatch();
