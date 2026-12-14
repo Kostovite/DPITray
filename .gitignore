@@ -1,0 +1,14 @@
+# downloaded third-party files (see get-goodbyedpi.ps1)
+goodbyedpi-*/
+
+# build output
+*.exe
+*.obj
+/manager/
+/ui/bin/
+/ui/obj/
+
+# personal host lists
+DpiTray.ini
+DpiTray.hosts
+*.tmp
